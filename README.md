@@ -1,7 +1,6 @@
 # LW005-MP iOS SDK Guide (Swift)
 
 * This package only supports devices based on LW005-MP.
-* It is the Swift version of the Objective-C module `MKLoRaWAN-MP`.
 * Only the SDK layer is documented here. The package also contains a built-in UI layer, which is not required for SDK integration.
 
 ## Contents
