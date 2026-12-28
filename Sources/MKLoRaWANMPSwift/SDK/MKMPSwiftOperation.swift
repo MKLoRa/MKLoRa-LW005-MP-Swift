@@ -1,0 +1,194 @@
+//
+//  MKMPSwiftOperation.swift
+//  MKLoRaWANMPSwiftSDK
+//
+//  Created by aa on 2026/12/23.
+//
+
+import Foundation
+@preconcurrency import CoreBluetooth
+
+import MKSwiftBleModule
+
+/// 通信任务（对应 OC `MKMPOperation`）
+public final class MKMPSwiftOperation: Operation, MKSwiftBleOperationProtocol, @unchecked Sendable {
+
+    public typealias CompleteBlock = (Error?, Any?) -> Void
+
+    // MARK: - Property
+
+    /// 超过 2s 没有接收到新的数据，超时
+    private var receiveTimer: DispatchSourceTimer?
+
+    /// 线程 ID
+    private let operationID: MKMPSwiftTaskOperationID
+
+    /// 线程结束时候的回调
+    private let completeBlock: CompleteBlock?
+
+    /// 发送命令回调
+    private let commandBlock: (() -> Void)?
+
+    /// 超时标志
+    private var timeout: Bool = false
+
+    /// 接受数据超时个数
+    private var receiveTimerCount: Int = 0
+
+    private let lock = NSLock()
+
+    private var _executing: Bool = false
+    private var _finished: Bool = false
+
+    // MARK: - Init
+
+    /// 初始化通信线程
+    /// - Parameters:
+    ///   - operationID: 当前线程的任务 ID
+    ///   - commandBlock: 发送命令回调
+    ///   - completeBlock: 数据通信完成回调
+    public init(operationID: MKMPSwiftTaskOperationID,
+                commandBlock: @escaping () -> Void,
+                completeBlock: @escaping CompleteBlock) {
+        self.operationID = operationID
+        self.commandBlock = commandBlock
+        self.completeBlock = completeBlock
+        super.init()
+    }
+
+    deinit {
+        receiveTimer?.cancel()
+        receiveTimer = nil
+    }
+
+    // MARK: - Operation
+
+    public override var isAsynchronous: Bool { true }
+
+    public override var isExecuting: Bool { _executing }
+
+    public override var isFinished: Bool { _finished }
+
+    public override func start() {
+        if isFinished || isCancelled {
+            willChangeValue(forKey: "isFinished")
+            _finished = true
+            didChangeValue(forKey: "isFinished")
+            return
+        }
+        willChangeValue(forKey: "isExecuting")
+        _executing = true
+        didChangeValue(forKey: "isExecuting")
+        startCommunication()
+    }
+
+    // MARK: - MKSwiftBleOperationProtocol
+
+    public func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic) {
+        dataParserReceivedData(MKMPSwiftTaskAdopter.parseReadData(with: characteristic))
+    }
+
+    public func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic) {
+        dataParserReceivedData(MKMPSwiftTaskAdopter.parseWriteData(with: characteristic))
+    }
+
+    // MARK: - Private method
+
+    private func startCommunication() {
+        if isCancelled {
+            return
+        }
+        commandBlock?()
+        startReceiveTimer()
+    }
+
+    /// 当 2s 内没有接收到新的数据的时候，也认为是接受超时
+    private func startReceiveTimer() {
+        let queue = DispatchQueue.global(qos: .default)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            self.lock.lock()
+            let isTimeout = self.timeout
+            let count = self.receiveTimerCount
+            if isTimeout || count >= 50 {
+                self.receiveTimerCount = 0
+                self.lock.unlock()
+                self.communicationTimeout()
+                return
+            }
+            self.receiveTimerCount += 1
+            self.lock.unlock()
+        }
+        if isCancelled {
+            return
+        }
+        timer.resume()
+        receiveTimer = timer
+    }
+
+    private func finishOperation() {
+        willChangeValue(forKey: "isExecuting")
+        _executing = false
+        didChangeValue(forKey: "isExecuting")
+        willChangeValue(forKey: "isFinished")
+        _finished = true
+        didChangeValue(forKey: "isFinished")
+    }
+
+    private func communicationTimeout() {
+        lock.lock()
+        timeout = true
+        lock.unlock()
+        receiveTimer?.cancel()
+        receiveTimer = nil
+        finishOperation()
+        completeBlock?(MKMPSwiftError.operation("Communication timeout"), nil)
+    }
+
+    private func dataParserReceivedData(_ dataDic: [String: Any]) {
+        if isCancelled || !_executing || dataDic.isEmpty || timeout {
+            return
+        }
+        guard let operationIDValue = intValue(from: dataDic["operationID"]),
+              let currentID = MKMPSwiftTaskOperationID(rawValue: operationIDValue) else {
+            return
+        }
+        if currentID == .default || currentID != operationID {
+            return
+        }
+        guard let returnData = dataDic["returnData"], !isEmptyReturnData(returnData) else {
+            return
+        }
+        receiveTimer?.cancel()
+        receiveTimer = nil
+        finishOperation()
+        completeBlock?(nil, returnData)
+    }
+
+    /// 兼容字典中 NSNumber / 字符串形式的数字取值
+    private func intValue(from value: Any?) -> Int? {
+        if let number = value as? Int {
+            return number
+        }
+        if let number = value as? NSNumber {
+            return number.intValue
+        }
+        if let string = value as? String {
+            return Int(string)
+        }
+        return nil
+    }
+
+    /// 兼容字典 / 分帧 Data 数组两种返回内容（多点数据时为 `[Data]`）
+    private func isEmptyReturnData(_ returnData: Any) -> Bool {
+        if let dic = returnData as? [String: Any] {
+            return dic.isEmpty
+        }
+        if let dataList = returnData as? [Data] {
+            return dataList.isEmpty
+        }
+        return false
+    }
+}
